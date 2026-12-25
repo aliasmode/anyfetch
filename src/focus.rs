@@ -109,7 +109,7 @@ pub(crate) fn focus(content: &str, query: &str, budget: usize) -> Option<String>
 }
 
 /// Lowercase words, without a plural "s" so that "timeouts" matches "timeout".
-fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+pub(crate) fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|letter: char| !letter.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(|word| {

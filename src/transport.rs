@@ -18,7 +18,8 @@ const IDENTITIES: [(Profile, Platform); 2] = [
 /// The time one request may take, from connecting to the last byte of the answer.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The identity for requests that carry a clearance from the user's Firefox.
+/// The identity for requests that carry a clearance from the user's Firefox, and for a second try
+/// at a Cloudflare challenge.
 const FIREFOX: (Profile, Platform) = (Profile::Firefox151, Platform::Linux);
 
 fn client(
@@ -93,14 +94,28 @@ async fn routed<F: Future<Output = Result<Body, ToolError>>>(
 ) -> Result<Body, ToolError> {
     let (proxy, both) = proxy()?;
     match request(proxy.is_none()).await {
-        Err(error) if both && refused(&error) => request(true).await.or(Err(error)),
+        Err(error) if both && refused(&error) => request(true).await.map_err(|mut direct| {
+            // A proxy that does not work says nothing about the site, so the site's own answer
+            // is the error. It names the proxy too, or nobody would know that it is down.
+            if error.code != "proxy_error" {
+                return error;
+            }
+            let note = "Check ~/.config/anyfetch/proxy";
+            direct.message = format!("{}. {}. {note}", direct.message, error.message);
+            direct
+        }),
         result => result,
     }
 }
 
 fn refused(error: &ToolError) -> bool {
     // A slow site is slow on both routes, so a timeout is not a refusal.
-    let codes = ["challenge_required", "rate_limited", "network_error"];
+    let codes = [
+        "challenge_required",
+        "rate_limited",
+        "network_error",
+        "proxy_error",
+    ];
     codes.contains(&error.code) || matches!(error.status, Some(401..=403))
 }
 
@@ -153,9 +168,10 @@ pub(crate) async fn get_with(
 }
 
 /// Like `get`, but retries a refused page. Cloudflare's verdict on one identical request varies
-/// between attempts (measured: about two in three pass), so a Cloudflare challenge is tried again
-/// as the same identity. Any other refusal is tried once as the second browser identity. A
-/// challenge that stays is passed once in `browser`, and the clearance is reused for the site.
+/// between attempts, and some sites pass Safari more often and others Firefox (measured on 9
+/// sites, 2026-12-25), so a Cloudflare challenge is tried again as the two in turn. Any other
+/// refusal is tried once as the second browser identity. A challenge that stays is passed once in
+/// `browser`, and the clearance is reused for the site.
 pub(crate) async fn get_page(
     url: &str,
     accept: fn(&str) -> bool,
@@ -185,13 +201,12 @@ async fn page(
             result => return result,
         }
     }
-    let first = || attempt(url, accept, IDENTITIES[0], None, direct);
-    let mut result = first().await;
-    for _ in 0..2 {
+    let mut result = attempt(url, accept, IDENTITIES[0], None, direct).await;
+    for identity in [FIREFOX, IDENTITIES[0], FIREFOX] {
         if !matches!(&result, Err(error) if cloudflare_challenge(error)) {
             break;
         }
-        result = first().await;
+        result = attempt(url, accept, identity, None, direct).await;
     }
     match result {
         Err(error) if cloudflare_challenge(&error) => {
@@ -400,6 +415,8 @@ pub fn check_response(response: &Response) -> Result<(), ToolError> {
         || status == 999;
     let code = if challenge {
         "challenge_required"
+    } else if status == 407 {
+        "proxy_error"
     } else if status == 429 {
         "rate_limited"
     } else if !response.status().is_success() {
@@ -409,7 +426,10 @@ pub fn check_response(response: &Response) -> Result<(), ToolError> {
     };
     Err(ToolError {
         code,
-        message: format!("The server returned HTTP {status}"),
+        message: match status {
+            407 => "The proxy refused the login (HTTP 407)".to_owned(),
+            _ => format!("The server returned HTTP {status}"),
+        },
         provider: None,
         status: Some(status),
         retry_after: response

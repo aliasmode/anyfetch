@@ -1,8 +1,9 @@
-use crate::{ToolError, fetch, transport};
+use crate::{ToolError, fetch, focus, transport};
 use clap::ValueEnum;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use url::Url;
 
 #[derive(
@@ -13,10 +14,9 @@ use url::Url;
 pub enum Provider {
     // Plain comments here: a documented variant turns the tool's JSON schema from a simple
     // list of names into a list of objects, which some agent harnesses read badly.
-    // Brave, Yahoo and DuckDuckGo at the same time, with their results merged.
+    // Yahoo and DuckDuckGo at the same time, with their results merged.
     #[default]
     Auto,
-    Brave,
     Yahoo,
     Duckduckgo,
     Searxng,
@@ -59,7 +59,6 @@ impl Provider {
     pub fn name(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Brave => "brave",
             Self::Yahoo => "yahoo",
             Self::Duckduckgo => "duckduckgo",
             Self::Searxng => "searxng",
@@ -81,17 +80,6 @@ impl Provider {
         };
         let (base, pairs): (&str, Vec<(&str, String)>) = match self {
             Self::Auto => unreachable!("auto is resolved to an engine before a request"),
-            Self::Brave => {
-                let mut pairs = vec![("q", with_site), ("source", "web".into())];
-                if let Some(time) = filters.time {
-                    let code = ["pd", "pw", "pm", "py"][time as usize];
-                    pairs.push(("tf", code.into()));
-                }
-                if page > 1 {
-                    pairs.push(("offset", (page - 1).to_string()));
-                }
-                ("https://search.brave.com/search", pairs)
-            }
             Self::Yahoo => {
                 let mut pairs = vec![("p", with_site)];
                 match filters.time {
@@ -246,22 +234,24 @@ pub async fn search_with(
     if provider != Provider::Auto {
         return ask(query, provider, searxng_url, filters).await;
     }
-    // Each engine refuses some requests, mostly after many in a short time, so ask all three.
-    let (brave, yahoo, duckduckgo) = tokio::join!(
-        ask(query, Provider::Brave, None, filters),
+    // Each engine refuses some requests, mostly after many in a short time, so ask both.
+    let (yahoo, duckduckgo) = tokio::join!(
         ask(query, Provider::Yahoo, None, filters),
         ask(query, Provider::Duckduckgo, None, filters),
     );
-    let mut answered: Vec<SearchResponse> = [brave, yahoo]
-        .into_iter()
-        .flatten()
-        .filter(|response| !response.results.is_empty())
-        .collect();
-    match duckduckgo {
-        Ok(response) if !response.results.is_empty() => answered.push(response),
-        // When the others have no answer, DuckDuckGo's answer or error is the one to act on.
-        other if answered.is_empty() => return other,
-        _ => {}
+    let (mut answered, mut failed) = (Vec::new(), Vec::new());
+    for result in [yahoo, duckduckgo] {
+        match result {
+            Ok(response) if !response.results.is_empty() => answered.push(response),
+            other => failed.push(other),
+        }
+    }
+    if answered.is_empty() {
+        // An engine that has no such filter was not asked, so the other's error is the one to
+        // act on.
+        let asked = |result: &Result<_, ToolError>| !matches!(result, Err(error) if error.code == "invalid_request");
+        let last = failed.iter().rposition(asked).unwrap_or(1);
+        return failed.swap_remove(last);
     }
     let engines = answered.iter().map(|response| response.provider).collect();
     let lists = answered
@@ -315,7 +305,6 @@ async fn ask(
         let body = response.text();
         let mut results = match provider {
             Provider::Auto => unreachable!("auto is resolved to an engine before a request"),
-            Provider::Brave => parse_brave(&body, response.status),
             Provider::Yahoo => parse_yahoo(&body, response.status),
             Provider::Duckduckgo => parse_duckduckgo(&body, response.status),
             Provider::Searxng => parse_searxng(&body, response.status),
@@ -327,6 +316,15 @@ async fn ask(
                     ..ToolError::new("unexpected_response", "The source did not return JSON")
                 }),
         }?;
+        if provider == Provider::Yahoo && !about(query, &results) {
+            return Err(ToolError {
+                status: Some(response.status),
+                ..ToolError::new(
+                    "challenge_required",
+                    "Yahoo answered with results for another query, as it does for an address that it does not trust; use a proxy",
+                )
+            });
+        }
         if provider == Provider::Duckduckgo
             && let Some(site) = &filters.site
         {
@@ -353,6 +351,30 @@ async fn ask(
     })
 }
 
+/// False when the results are for another query. Yahoo sends such results, with a normal status,
+/// to an address that it does not trust. Measured on 54 answers (2026-12-25): a result holds on
+/// average at least 33% of the query's words in a real answer, and at most 17% in a false one.
+fn about(query: &str, results: &[SearchHit]) -> bool {
+    let mut words = HashSet::new();
+    for word in focus::words(query) {
+        let letters: Vec<char> = word.chars().collect();
+        // Chinese and Japanese have no spaces between words, so each pair of characters counts.
+        if letters
+            .iter()
+            .any(|letter| matches!(letter, '\u{3040}'..='\u{9fff}'))
+        {
+            words.extend(letters.windows(2).map(String::from_iter));
+        } else if letters.len() > 2 {
+            words.insert(word);
+        }
+    }
+    let held = results.iter().map(|hit| {
+        let text = format!("{} {} {}", hit.title, hit.url, hit.snippet).to_lowercase();
+        words.iter().filter(|word| text.contains(*word)).count()
+    });
+    4 * held.sum::<usize>() >= words.len() * results.len()
+}
+
 /// Adds the page content to the first `count` results. The pages share the default size.
 pub async fn read_results(
     response: &mut SearchResponse,
@@ -367,32 +389,6 @@ pub async fn read_results(
         let focused = page.map(|page| page.focus(query, fetch::DEFAULT_QUERY_CHARS));
         hit.content = focused.ok().map(|page| page.content);
     }
-}
-
-pub fn parse_brave(html: &str, status: u16) -> Result<Vec<SearchHit>, ToolError> {
-    let document = dom_query::Document::from(html);
-    let hits: Vec<_> = document
-        .select("div.snippet[data-type=web]")
-        .iter()
-        .filter_map(|result| {
-            let url = result.select("a").attr("href")?;
-            let title = result.select(".title").text();
-            let snippet = result.select(".generic-snippet .content").text();
-            let web = Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
-            (web && !title.trim().is_empty())
-                .then(|| SearchHit::new(title.trim(), &*url, snippet.trim()))
-        })
-        .collect();
-    if hits.is_empty() {
-        return Err(ToolError {
-            status: Some(status),
-            ..ToolError::new(
-                "unexpected_response",
-                "Brave did not return recognizable search results",
-            )
-        });
-    }
-    Ok(hits)
 }
 
 pub fn parse_yahoo(html: &str, status: u16) -> Result<Vec<SearchHit>, ToolError> {
@@ -641,6 +637,31 @@ mod tests {
     }
 
     #[test]
+    fn tells_results_for_another_query_from_real_ones() {
+        let hits = |titles: &[&str]| -> Vec<SearchHit> {
+            let hit = |title: &&str| SearchHit::new(*title, "https://example.org/", "");
+            titles.iter().map(hit).collect()
+        };
+        let query = "octo browser free trial promo code";
+        assert!(about(
+            query,
+            &hits(&["Octo Browser promo codes", "Try Octo Browser for free"])
+        ));
+        // One word in common by chance is not enough.
+        assert!(!about(
+            query,
+            &hits(&["Garage doors", "Commercial doors", "Free door repair quote"])
+        ));
+        assert!(about("东京 天气 预报", &hits(&["东京天气预报一周"])));
+        assert!(!about(
+            "东京 天气 预报",
+            &hits(&["Online business banking"])
+        ));
+        // A query with short words only cannot be judged.
+        assert!(about("C#", &hits(&["A tour of the language"])));
+    }
+
+    #[test]
     fn provider_selection_builds_only_the_selected_endpoint() {
         assert_eq!(Provider::default().name(), "auto");
         let filters = Filters {
@@ -650,16 +671,6 @@ mod tests {
         };
         let instance = Some("https://example.org/nested/?old=value#fragment");
         for (provider, address, expected) in [
-            (
-                Provider::Brave,
-                "https://search.brave.com/search",
-                vec![
-                    ("q", "Rust & 日本語 site:example.com"),
-                    ("source", "web"),
-                    ("tf", "pm"),
-                    ("offset", "1"),
-                ],
-            ),
             (
                 Provider::Searxng,
                 "https://example.org/nested/search",

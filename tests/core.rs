@@ -1,6 +1,6 @@
 use anyfetch::{
     fetch::extract,
-    search::{parse_brave, parse_duckduckgo, parse_searxng, parse_yahoo},
+    search::{parse_duckduckgo, parse_searxng, parse_yahoo},
 };
 
 #[test]
@@ -48,24 +48,6 @@ fn duckduckgo_distinguishes_challenges_empty_results_and_bad_pages() {
             "unexpected_response"
         );
     }
-}
-
-#[test]
-fn brave_returns_web_results_with_direct_links() {
-    let hits = parse_brave(include_str!("fixtures/brave.html"), 200).unwrap();
-    assert_eq!(hits.len(), 2);
-    assert_eq!(hits[0].url, "https://corrode.dev/blog/async/");
-    assert_eq!(
-        hits[0].title,
-        "The State of Async Rust: Runtimes | corrode Rust Consulting"
-    );
-    assert!(
-        hits[0]
-            .snippet
-            .contains("Tokio stands as Rust’s canonical async runtime.")
-    );
-    let error = parse_brave("<html><body>Checking your browser</body></html>", 200).unwrap_err();
-    assert_eq!(error.code, "unexpected_response");
 }
 
 #[test]

@@ -32,7 +32,7 @@ Sites: measured on 2026-10-12 with version 0.8.0. Questions: measured on 2026-10
 
 ## What your agent gets
 
-- **Search with no key.** Brave, Yahoo and DuckDuckGo results, with domain and date filters, quoted phrases and paging. Specialist sources for GitHub, Stack Overflow, Hacker News, arXiv and research papers. Or your own SearXNG.
+- **Search with no key.** Yahoo and DuckDuckGo results, with domain and date filters, quoted phrases and paging. Specialist sources for GitHub, Stack Overflow, Hacker News, arXiv and research papers. Or your own SearXNG.
 - **Search and read in one call.** Ask for the top results together with the result list, and get the parts of each page that match your query.
 - **Answers, not whole pages.** Give a question with the URL, and get only the parts of the page that match it. The Python 3.15 release notes are 218,000 characters; the answer to one question about them came back in 2,200.
 - **Clean Markdown.** Links, tables and code blocks stay intact. Long pages come in parts.
@@ -244,8 +244,7 @@ Each result has `title`, `url` and `snippet`, and `content` when you set `read`.
 
 | Provider | Source |
 | --- | --- |
-| `auto` | Brave, Yahoo and DuckDuckGo at the same time. Their lists are merged, and pages that several engines rank high come first. `engines` names the engines that answered. |
-| `brave` | Brave Search. About 20 results per page. |
+| `auto` | Yahoo and DuckDuckGo at the same time. Their lists are merged, and pages that both rank high come first. `engines` names the engines that answered. |
 | `yahoo` | Yahoo Search. 7 results per page. No `year` filter. |
 | `duckduckgo` | DuckDuckGo. First page only. |
 | `searxng` | Your own SearXNG instance. |
@@ -267,6 +266,7 @@ A failed call returns an `error` object with a `code` the agent can act on:
 | `http_error` | The site refused the request. `status` has the HTTP code. |
 | `rate_limited` | The site asked to slow down. `retry_after` has the wait, when given. |
 | `timeout` | The site did not answer within 30 seconds. |
+| `proxy_error` | The proxy in `~/.config/anyfetch/proxy` refused the login or did not connect. |
 | `unsupported_content` | The URL is not text or a PDF (an image, for example). |
 | `extraction_failed` | The page has no readable content. A scanned PDF has no text. |
 

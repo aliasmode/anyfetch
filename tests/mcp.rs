@@ -127,7 +127,6 @@ async fn stdio_exposes_two_tools_and_preserves_results_and_errors() {
                 tool["inputSchema"]["$defs"]["Provider"]["enum"],
                 json!([
                     "auto",
-                    "brave",
                     "yahoo",
                     "duckduckgo",
                     "searxng",
