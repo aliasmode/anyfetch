@@ -17,6 +17,10 @@ pub const DEFAULT_MAX_CHARS: usize = 50_000;
 /// for the matching parts of a page, and a tenth of a whole page.
 pub const DEFAULT_QUERY_CHARS: usize = 5_000;
 
+/// A page with scripts and less content than this can hold more after the scripts ran. Pages
+/// such as TikTok, Weather and Mastodon give 60 to 310 characters without them (2026-12-28).
+const LITTLE_TEXT: usize = 500;
+
 #[derive(Debug, Serialize)]
 pub struct Extracted {
     pub title: String,
@@ -75,6 +79,9 @@ pub struct Options<'a> {
     /// A program that runs a page's scripts and prints the finished HTML, for pages that hold
     /// no text without them. See [`crate::render::renderer`].
     pub renderer: Option<&'a Path>,
+    /// Blood Browser, for pages that refuse plain requests, and for pages that need their
+    /// scripts when `renderer` does not read them. See [`crate::render::blood`].
+    pub blood: Option<&'a Path>,
     /// Keep a copy of each public page for 15 minutes and answer from it.
     pub cache: bool,
     /// Fetch the page again and replace the copy.
@@ -85,6 +92,7 @@ pub struct Options<'a> {
 pub struct Helpers {
     browser: Option<PathBuf>,
     renderer: Option<PathBuf>,
+    blood: Option<PathBuf>,
 }
 
 impl Helpers {
@@ -92,6 +100,7 @@ impl Helpers {
         Self {
             browser: crate::clearance::browser(),
             renderer: render::renderer(),
+            blood: render::blood(),
         }
     }
 
@@ -100,6 +109,7 @@ impl Helpers {
         Options {
             browser: self.browser.as_deref(),
             renderer: self.renderer.as_deref(),
+            blood: self.blood.as_deref(),
             cache: true,
             fresh,
         }
@@ -176,7 +186,35 @@ async fn download(url: &str, options: Options<'_>) -> Result<FetchResponse, Tool
     }
     let address = alternates::same_page(url);
     let address = address.as_deref().unwrap_or(url);
-    let response = transport::get_page(address, supported, options.browser).await?;
+    let response = match transport::get_page(address, supported, options.browser).await {
+        Err(error) if transport::refused_page(&error) && transport::public_site(address) => {
+            // Scripts do not help Blood Browser with a site that refuses it (measured on 97 sites,
+            // 2026-12-28). Lightpanda opens a few of these.
+            let last = Options {
+                blood: None,
+                ..options
+            };
+            if let Some(page) = open_refused(address, options).await {
+                page
+            } else if let Some((final_url, page)) = rendered(address, last, 0).await {
+                return Ok(FetchResponse {
+                    requested_url: url.to_owned(),
+                    url: final_url,
+                    status: 200,
+                    content_type: "text/html".to_owned(),
+                    retrieved_at: crate::retrieved_at(),
+                    title: Some(page.title),
+                    description: page.description,
+                    total_chars: page.content.chars().count(),
+                    content: page.content,
+                    focused: false,
+                });
+            } else {
+                return Err(error);
+            }
+        }
+        response => response?,
+    };
     let final_url = response.url;
     let status = response.status;
     let content_type = response.content_type;
@@ -215,17 +253,16 @@ async fn download(url: &str, options: Options<'_>) -> Result<FetchResponse, Tool
                 content: page.content,
                 summary_only: false,
             });
+            let known = own.is_some();
             let mut extracted = own.map_or_else(|| extract(&body, &final_url), Ok);
-            // A page with no article and no data needs its scripts. Run them when a renderer
-            // is installed; it makes its own request, so not behind a proxy.
-            let shell = extracted.as_ref().map_or(true, |page| page.summary_only);
-            if shell
-                && let Some(renderer) = options.renderer
-                && transport::direct()
-                && let Some(html) = render::render(renderer, &final_url).await
-                && let Some(page) = extract_rendered(&html, &final_url)
-                && page.content.len() > extracted.as_ref().map_or(0, |plain| plain.content.len())
-            {
+            // A page with no article and no data needs its scripts, and so does one with scripts
+            // and almost no text: a menu, or "Loading". Run them when an engine is installed.
+            let shell = extracted.as_ref().map_or(true, |page| {
+                page.summary_only
+                    || (!known && page.content.len() < LITTLE_TEXT && body.contains("<script"))
+            });
+            let plain = extracted.as_ref().map_or(0, |page| page.content.len());
+            if shell && let Some((_, page)) = rendered(&final_url, options, plain).await {
                 extracted = Ok(page);
             }
             let extracted = extracted?;
@@ -250,6 +287,47 @@ async fn download(url: &str, options: Options<'_>) -> Result<FetchResponse, Tool
         content,
         focused: false,
     })
+}
+
+/// A page that refused plain requests, as Blood Browser gets it without scripts. That takes less
+/// than a second, so it uses the same routes as plain requests: the proxy, then direct. The
+/// verdict of a site varies between identical requests, so each route gets a second try.
+async fn open_refused(url: &str, options: Options<'_>) -> Option<transport::Body> {
+    let blood = options.blood?;
+    let routes = transport::routes();
+    for direct in routes.iter().chain(&routes).copied() {
+        if let Some(page) = render::blood_page(blood, url, false, direct).await {
+            return Some(transport::Body {
+                url: page.url,
+                status: 200,
+                content_type: "text/html; charset=utf-8".to_owned(),
+                bytes: page.html.into_bytes(),
+            });
+        }
+    }
+    None
+}
+
+/// The address and the content of a page after its scripts ran, when that gives more than
+/// `plain` bytes of content. Lightpanda reads more of these pages and is faster (measured on 28
+/// pages, 2026-12-28), so Blood Browser is second.
+async fn rendered(url: &str, options: Options<'_>, plain: usize) -> Option<(String, Extracted)> {
+    let direct = transport::direct();
+    // An address on this machine or its network means another machine to the proxy.
+    if !direct && !transport::public_site(url) {
+        return None;
+    }
+    let read = |page: Option<render::Page>| {
+        let page = page?;
+        let content = extract_rendered(&page.html, &page.url)?;
+        (content.content.len() > plain).then_some((page.url, content))
+    };
+    if let Some(program) = options.renderer
+        && let Some(found) = read(render::lightpanda(program, url, direct).await)
+    {
+        return Some(found);
+    }
+    read(render::blood_page(options.blood?, url, true, direct).await)
 }
 
 fn supported(media_type: &str) -> bool {

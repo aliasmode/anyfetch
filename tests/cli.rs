@@ -148,12 +148,12 @@ async fn cli_fetch_sends_a_saved_clearance_for_the_site() {
 /// leave it.
 #[cfg(unix)]
 const FAKE_RENDERER: &str = r#"#!/bin/sh
-echo "$@" > "$(dirname "$0")/arguments"
-cat <<'HTML'
+cat <<HTML
 <html><head><title>App</title></head><body><article><h1>Dashboard</h1>
 <p>This text exists only after the page's scripts run, so a plain request cannot read it.</p>
 <p>The renderer runs the scripts and prints the finished page for the same extraction.</p>
 <p>A third paragraph gives the article enough length to count as readable content here.</p>
+<p>Arguments: $@</p>
 </article></body></html>
 HTML
 "#;
@@ -185,6 +185,7 @@ async fn cli_fetch_renders_a_page_that_has_no_text_without_its_scripts() {
             .env("HOME", &home)
             .env("ANYFETCH_BROWSER", "off")
             .env("ANYFETCH_RENDERER", &renderer)
+            .env("ANYFETCH_BLOOD", "off")
             .kill_on_drop(true)
             .output(),
     )
@@ -192,20 +193,15 @@ async fn cli_fetch_renders_a_page_that_has_no_text_without_its_scripts() {
     .unwrap()
     .unwrap();
     fixture.await.unwrap();
-    let arguments = std::fs::read_to_string(home.join("arguments")).unwrap();
     std::fs::remove_dir_all(&home).unwrap();
     assert!(output.status.success());
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(
-        value["content"]
-            .as_str()
-            .unwrap()
-            .contains("only after the page's scripts run")
-    );
+    let content = value["content"].as_str().unwrap();
+    assert!(content.contains("only after the page's scripts run"));
     assert_eq!(value["title"], "App");
-    assert_eq!(
-        arguments.trim(),
-        format!("fetch --dump html --wait-until networkidle --wait-ms 10000 {url}")
+    assert!(
+        content.contains("fetch --json --dump html --wait-until networkidle --wait-ms 10000"),
+        "{content}"
     );
 }
 
@@ -253,9 +249,9 @@ async fn cli_setup_connects_the_harnesses_on_the_path() {
     let _ = std::fs::remove_dir_all(home);
 }
 
-/// Answers one request to `listener`.
+/// Answers one request to `listener` and returns that request.
 #[cfg(target_os = "linux")]
-async fn answer(listener: &TcpListener, status: &str, body: &str) {
+async fn answer(listener: &TcpListener, status: &str, body: &str) -> String {
     let (mut socket, _) = listener.accept().await.unwrap();
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
@@ -269,6 +265,7 @@ async fn answer(listener: &TcpListener, status: &str, body: &str) {
         .write_all(format!("{head}{body}").as_bytes())
         .await
         .unwrap();
+    String::from_utf8(request).unwrap()
 }
 
 // 127.0.0.2 is a loopback address that the proxy does not skip. Only Linux has it by default.
@@ -297,6 +294,7 @@ async fn cli_goes_direct_when_the_proxy_route_is_refused_and_the_file_allows_it(
             .env("HOME", &home)
             .env("ANYFETCH_BROWSER", "off")
             .env("ANYFETCH_RENDERER", "off")
+            .env("ANYFETCH_BLOOD", "off")
             .kill_on_drop(true)
             .output(),
     )
@@ -341,6 +339,7 @@ async fn cli_names_a_proxy_that_refuses_the_login_when_the_site_fails_too() {
             .env("HOME", &home)
             .env("ANYFETCH_BROWSER", "off")
             .env("ANYFETCH_RENDERER", "off")
+            .env("ANYFETCH_BLOOD", "off")
             .kill_on_drop(true)
             .output(),
     )
@@ -356,4 +355,74 @@ async fn cli_names_a_proxy_that_refuses_the_login_when_the_site_fails_too() {
         message.contains("404") && message.contains("407"),
         "{message}"
     );
+}
+
+/// Asks for the page through the proxy it was given, as Blood Browser does, and reports what it
+/// could see of the user's files and environment.
+#[cfg(target_os = "linux")]
+const FAKE_BLOOD: &str = r#"#!/bin/bash
+[[ "$*" == "html --json --timeout-ms 25000 --no-js --proxy http://127.0.0.1:"* ]] || exit 1
+port=${7##*:}
+exec 3<>"/dev/tcp/127.0.0.1/$port"
+printf 'GET %s HTTP/1.1\r\nHost: site.example\r\n\r\n' "$8" >&3
+page=$(sed '1,/^\r$/d' <&3)
+secret=$(cat "${0%/*}/.config/anyfetch/proxy" 2>/dev/null)
+printf '{"url":"%s","status":200,"content":"%s<p>Key: [%s] File: [%s]</p></article>"}' \
+  "$8" "$page" "$AGENT_KEY" "$secret"
+"#;
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cli_opens_a_refused_page_with_blood_browser_behind_the_proxy_and_hides_the_password() {
+    use std::os::unix::fs::PermissionsExt;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let home = std::env::temp_dir().join(format!("anyfetch-blood-{}", std::process::id()));
+    let config = home.join(".config/anyfetch");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = format!("{}:user:pass\n", proxy.local_addr().unwrap());
+    std::fs::write(config.join("proxy"), file).unwrap();
+    let blood = home.join("blood");
+    std::fs::write(&blood, FAKE_BLOOD).unwrap();
+    std::fs::set_permissions(&blood, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fixture = tokio::spawn(async move {
+        // Both browser identities are refused, then the engine asks through the same proxy.
+        answer(&proxy, "403 Forbidden", "<html><body>Denied</body></html>").await;
+        answer(&proxy, "403 Forbidden", "<html><body>Denied</body></html>").await;
+        let page = "<title>Open</title><article><h1>Open</h1><p>The site sent this page to the other engine, and it has enough words to count as an article for the reader.</p>";
+        answer(&proxy, "200 OK", page).await
+    });
+    let output = timeout(
+        Duration::from_secs(10),
+        Command::new(env!("CARGO_BIN_EXE_anyfetch"))
+            .args(["fetch", "http://site.example/page"])
+            .env("HOME", &home)
+            .env("AGENT_KEY", "agent-secret")
+            .env("ANYFETCH_BROWSER", "off")
+            .env("ANYFETCH_RENDERER", "off")
+            .env("ANYFETCH_BLOOD", &blood)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let request = fixture.await.unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let content = value["content"].as_str().unwrap_or_default();
+    assert!(
+        content.contains("sent this page to the other engine"),
+        "{value}"
+    );
+    // base64 of user:pass
+    assert!(
+        request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
+        "{request}"
+    );
+    assert!(!content.contains("agent-secret"), "{content}");
+    // A kernel without Landlock has no lock to test.
+    let locks = std::fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
+    if locks.contains("landlock") {
+        assert!(!content.contains("user:pass"), "{content}");
+    }
 }

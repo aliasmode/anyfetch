@@ -37,7 +37,7 @@ Sites: measured on 2026-10-12 with version 0.8.0. Questions: measured on 2026-10
 - **Answers, not whole pages.** Give a question with the URL, and get only the parts of the page that match it. The Python 3.15 release notes are 218,000 characters; the answer to one question about them came back in 2,200.
 - **Clean Markdown.** Links, tables and code blocks stay intact. Long pages come in parts.
 - **PDFs.** Papers and reports come back as text, page by page.
-- **Sites that need JavaScript.** Anyfetch reads the data inside the page, and uses the site's public API or feed for Stack Overflow, Reddit, IMDb, X posts, PyPI and crates.io. A Reddit thread comes with every comment and its score. No browser runs. For pages that hold nothing without their scripts, it can use Lightpanda, an optional small engine.
+- **Sites that need JavaScript.** Anyfetch reads the data inside the page, and uses the site's public API or feed for Stack Overflow, Reddit, IMDb, X posts, PyPI and crates.io. A Reddit thread comes with every comment and its score. No browser runs. For pages that hold nothing without their scripts, it can use Lightpanda or Blood Browser, two optional small engines.
 - **News and answers.** Full articles on Reuters and Bloomberg, the latest articles of The Economist, and the answers on Quora, from the data that these sites send.
 - **Home pages and listings.** A page with no single article comes back as its headlines and links, in page order.
 - **Browser-grade requests.** Safari's TLS, HTTP/2 and header fingerprint. A refused fetch is retried automatically, as the same browser or as a second one. Bot checks that are one fixed step, as on Reddit and Behance, are passed.
@@ -298,20 +298,36 @@ Notes:
 - A clearance belongs to the address that earned it, so the browser is not used together with a proxy.
 - Saved clearances are in `~/.config/anyfetch/clearance/`. Delete a file to forget a site.
 
-## Pages that need their scripts
+## Optional engines
 
-Most pages give Anyfetch their text without JavaScript: it is in the HTML, in the page's data, or behind a public API. A few hold nothing until their scripts run. MSN, Spotify and Airbnb are examples. For those, Anyfetch can use [Lightpanda](https://github.com/lightpanda-io/browser), a small headless engine without a full browser.
+Two small headless engines read pages that plain requests cannot. Both are optional and separate. Put one or both on your `PATH`, and Anyfetch uses them only for the pages that need them, so all other pages stay fast.
 
-Lightpanda is optional and separate. Install it from its README, put `lightpanda` on your `PATH`, and Anyfetch uses it for the pages that need it. In our test, MSN went from no content to 154,000 characters in 12 seconds, and Spotify from no content to 23,000 characters in 3 seconds. Pages that already work are not rendered, so they stay fast.
+| Engine | Used for |
+| --- | --- |
+| [Lightpanda](https://github.com/lightpanda-io/browser) (`lightpanda`) | Pages that hold nothing, or almost nothing, until their scripts run, such as MSN, Spotify and TikTok. |
+| [Blood Browser](https://github.com/context-dot-dev/blood-browser) (`blood-browser`) | Pages that refuse Anyfetch, such as the Financial Times, Crunchbase and Glassdoor. Also pages that need their scripts, when Lightpanda is not installed or does not read them. |
+
+Measured on 2026-12-28 from a cloud server, with no Firefox. The range is the lowest and the highest run.
+
+| | No engine | Lightpanda | Blood Browser | Both |
+| --- | --- | --- | --- | --- |
+| Sites read, of the 97 in [the benchmark](#benchmark) | 69 to 72 | 80 | 81 | 84 to 85 |
+| Pages read, of 28 that need their scripts | 9 | 22 | 19 | 23 |
+
+A refused page takes Blood Browser under a second, because it runs no scripts there. A page that needs its scripts takes 1 to 10 seconds. A page that stays closed gives its error up to 5 seconds later than without an engine.
 
 | Setting | Effect |
 | --- | --- |
-| `ANYFETCH_RENDERER=off` | Never start the renderer. |
+| `ANYFETCH_RENDERER=off` | Never start Lightpanda. |
 | `ANYFETCH_RENDERER=/path/to/lightpanda` | Use this program. |
+| `ANYFETCH_BLOOD=off` | Never start Blood Browser. |
+| `ANYFETCH_BLOOD=/path/to/blood-browser` | Use this program. |
 
 Notes:
 
-- Lightpanda makes its own requests. It is not used together with a proxy, and a site with a bot check can refuse it.
+- Blood Browser is a pre-alpha project.
+- On Linux, Anyfetch locks both engines with Landlock: they can read the system folders and their own program, and none of your files. On every system except Windows, they do not get your environment variables.
+- With a proxy, the engines use it too. They never see its password.
 - A rendered application page, such as a feed or a listing, comes back as the whole page in Markdown.
 
 ## Use a proxy
@@ -330,7 +346,7 @@ Need a proxy? Use [NobleProxy](https://nobleproxy.com/?utm_source=anyfetch&utm_m
 
 ## What it does not do
 
-Anyfetch itself does not run JavaScript, solve CAPTCHAs or log in. A page that shows its content only after its scripts run, with no data inside the HTML and no public API, returns its title and description unless Lightpanda is installed. It reads what a site sends to a first-time visitor. A page that needs a CAPTCHA, an account or a subscription to load stays closed, and Anyfetch says so with an error code.
+Anyfetch itself does not run JavaScript, solve CAPTCHAs or log in. A page that shows its content only after its scripts run, with no data inside the HTML and no public API, returns its title and description unless [an engine](#optional-engines) is installed. It reads what a site sends to a first-time visitor. A page that needs a CAPTCHA, an account or a subscription to load stays closed, and Anyfetch says so with an error code.
 
 Does your agent need a real browser, with logins and saved sessions? Use [AliasMode](https://aliasmode.com/use-cases/ai-agents/). It is our free, open-source antidetect browser, and it has its own MCP server for agents.
 

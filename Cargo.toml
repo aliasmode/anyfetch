@@ -12,6 +12,7 @@ keywords = ["mcp", "web-search", "web-fetch", "ai-agents", "cli"]
 categories = ["command-line-utilities", "web-programming::http-client"]
 
 [dependencies]
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 dom_query = { version = "=0.28.0", features = ["markdown"] }
 encoding_rs = "0.8"
@@ -29,6 +30,9 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-
 url = "2"
 wreq = { version = "=0.16.1", features = ["cookies", "charset", "gzip", "brotli", "deflate", "zstd"] }
 wreq-util = { version = "=0.2.0", features = ["emulation", "emulation-compression"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.7"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "net", "process", "time"] }

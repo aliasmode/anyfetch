@@ -2,8 +2,13 @@ use crate::{
     ToolError, anubis, challenge,
     clearance::{self, Clearance},
 };
+use base64::Engine;
 use encoding_rs::{Encoding, UTF_8};
 use std::{path::Path, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 use url::{Host, Url};
 use wreq::{Client, NoProxy, Proxy, Response, cookie::Jar};
 use wreq_util::{Emulation, Platform, Profile};
@@ -51,39 +56,118 @@ fn client(
     Ok((builder.build()?, jar))
 }
 
+/// The proxy of the user: its address, username and password.
+struct Login {
+    address: String,
+    username: String,
+    password: String,
+}
+
+fn invalid_proxy() -> ToolError {
+    ToolError::new(
+        "proxy_error",
+        "The proxy file must contain host:port:username:password, and can have a second line: direct",
+    )
+}
+
 /// Optional HTTP proxy from `~/.config/anyfetch/proxy`: one `host:port:username:password` line.
 /// Then every request goes through the proxy. With a second line `direct`, a request that is
 /// refused through the proxy is sent again straight to the site.
-fn proxy() -> Result<(Option<Proxy>, bool), ToolError> {
+fn login() -> Result<(Option<Login>, bool), ToolError> {
     let Some(home) = std::env::home_dir() else {
         return Ok((None, false));
     };
     let Ok(file) = std::fs::read_to_string(home.join(".config/anyfetch/proxy")) else {
         return Ok((None, false));
     };
-    let invalid = || {
-        ToolError::new(
-            "proxy_error",
-            "The proxy file must contain host:port:username:password, and can have a second line: direct",
-        )
-    };
     let mut lines = file.lines().map(str::trim).filter(|line| !line.is_empty());
     let mut parts = lines.next().unwrap_or_default().splitn(4, ':');
     let (Some(host), Some(port), Some(username), Some(password)) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err(invalid());
+        return Err(invalid_proxy());
     };
     let both = match lines.next() {
         None => false,
         Some("direct") => true,
-        Some(_) => return Err(invalid()),
+        Some(_) => return Err(invalid_proxy()),
     };
-    let proxy = Proxy::all(format!("http://{host}:{port}"))
-        .map_err(|_| invalid())?
-        .basic_auth(username, password)
+    let login = Login {
+        address: format!("{host}:{port}"),
+        username: username.to_owned(),
+        password: password.to_owned(),
+    };
+    Ok((Some(login), both))
+}
+
+fn proxy() -> Result<(Option<Proxy>, bool), ToolError> {
+    let (Some(login), both) = login()? else {
+        return Ok((None, false));
+    };
+    let proxy = Proxy::all(format!("http://{}", login.address))
+        .map_err(|_| invalid_proxy())?
+        .basic_auth(&login.username, &login.password)
         .no_proxy(NoProxy::from_string("localhost,127.0.0.1,::1"));
     Ok((Some(proxy), both))
+}
+
+/// A local address that passes connections on to the user's proxy and adds the login. It is open
+/// until it is dropped.
+pub(crate) struct Relay {
+    pub address: String,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+impl Relay {
+    pub async fn start() -> Option<Self> {
+        let login = Arc::new(login().ok()?.0?);
+        let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
+        let address = format!("http://{}", listener.local_addr().ok()?);
+        let listener = tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let login = login.clone();
+                tokio::spawn(async move { relay(client, &login).await });
+            }
+        });
+        Some(Self { address, listener })
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+async fn relay(mut client: TcpStream, login: &Login) -> std::io::Result<()> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") && head.len() < 65536 {
+        head.push(client.read_u8().await?);
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut lines = head.trim_end().split("\r\n");
+    let request = lines.next().unwrap_or_default();
+    let pair = format!("{}:{}", login.username, login.password);
+    let basic = base64::engine::general_purpose::STANDARD.encode(pair);
+    let mut sent = format!("{request}\r\nProxy-Authorization: Basic {basic}\r\n");
+    // Only the first request of a connection gets the login, so a plain HTTP connection carries
+    // one request. A CONNECT tunnel is not affected.
+    if !request.starts_with("CONNECT ") {
+        sent.push_str("Connection: close\r\n");
+    }
+    for line in lines {
+        let name = line.split(':').next().unwrap_or_default();
+        let own = ["proxy-authorization", "proxy-connection", "connection"];
+        if !own.iter().any(|own| name.eq_ignore_ascii_case(own)) {
+            sent.push_str(line);
+            sent.push_str("\r\n");
+        }
+    }
+    sent.push_str("\r\n");
+    let mut proxy = TcpStream::connect(&login.address).await?;
+    proxy.write_all(sent.as_bytes()).await?;
+    tokio::io::copy_bidirectional(&mut client, &mut proxy).await?;
+    Ok(())
 }
 
 /// Runs `request` through the proxy if there is one. When the site refuses the proxy's address,
@@ -235,9 +319,24 @@ fn cloudflare_challenge(error: &ToolError) -> bool {
     error.code == "challenge_required" && error.status == Some(403)
 }
 
+/// The site answered, and what it sent is a refusal and not the page. 402 is the answer of some
+/// news sites to programs.
+pub(crate) fn refused_page(error: &ToolError) -> bool {
+    error.code == "challenge_required" || matches!(error.status, Some(401..=403))
+}
+
+/// The routes to a site in the order tried, `true` for the one without the proxy.
+pub(crate) fn routes() -> Vec<bool> {
+    match login() {
+        Ok((None, _)) => vec![true],
+        Ok((Some(_), true)) => vec![false, true],
+        _ => vec![false],
+    }
+}
+
 /// True when requests may go straight to the site and not only through a proxy.
 pub(crate) fn direct() -> bool {
-    matches!(proxy(), Ok((None, _) | (_, true)))
+    routes().contains(&true)
 }
 
 /// The browser is kept away from addresses that are not public sites.
